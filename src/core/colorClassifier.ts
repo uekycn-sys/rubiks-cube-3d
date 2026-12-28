@@ -5,6 +5,7 @@
  */
 
 import { Face, FACE_OFFSETS } from './types';
+import { validateCubeState } from './cubeValidator';
 
 export interface RgbColor {
   r: number; // 0..255
@@ -106,9 +107,16 @@ export function classifyLabAgainstCentroids(
  * Uses Negative Cycle Elimination on the 6-color residual graph to guarantee the exact
  * global minimum total perceptual Delta-E error.
  */
-export function calibrateAndSolveColors(
-  capturedFaces: Record<Face, LabColor[]>
-): string {
+export interface ColorSolveResult {
+  facelets: string;
+  lowConfidenceIndices: number[];
+}
+
+export function calibrateAndSolveColorsWithConfidence(
+  capturedFaces: Record<Face, LabColor[]>,
+  marginThreshold = 15,
+  maxFlagged = 6
+): ColorSolveResult {
   // 1. Extract the 6 real-world center LAB centroids under current lighting
   const centroids: Record<Face, LabColor> = {
     U: capturedFaces.U[4],
@@ -248,12 +256,42 @@ export function calibrateAndSolveColors(
     }
   }
 
-  // 5. Write resolved 54-char facelet string
+  // 5. Write resolved 54-char facelet string & compute per-tile confidence margins
+  const confidenceList: Array<{ faceletIndex: number; margin: number }> = [];
   for (let i = 0; i < items.length; i++) {
-    result[items[i].faceletIndex] = ALL_FACES[assignment[i]];
+    const assignedColor = assignment[i];
+    result[items[i].faceletIndex] = ALL_FACES[assignedColor];
+
+    const assignedCost = items[i].costs[assignedColor];
+    let bestAltCost = Infinity;
+    for (let c = 0; c < 6; c++) {
+      if (c === assignedColor) continue;
+      if (items[i].costs[c] < bestAltCost) {
+        bestAltCost = items[i].costs[c];
+      }
+    }
+    confidenceList.push({
+      faceletIndex: items[i].faceletIndex,
+      margin: bestAltCost - assignedCost,
+    });
   }
 
-  return result.join('');
+  confidenceList.sort((a, b) => a.margin - b.margin);
+  const lowConfidenceIndices = confidenceList
+    .filter((entry) => entry.margin < marginThreshold)
+    .slice(0, maxFlagged)
+    .map((entry) => entry.faceletIndex);
+
+  return {
+    facelets: result.join(''),
+    lowConfidenceIndices,
+  };
+}
+
+export function calibrateAndSolveColors(
+  capturedFaces: Record<Face, LabColor[]>
+): string {
+  return calibrateAndSolveColorsWithConfidence(capturedFaces).facelets;
 }
 
 /**
@@ -300,4 +338,241 @@ export function sampleGrid3x3FromCanvas(
   }
 
   return samples;
+}
+
+const ROT90_CW_INDEX = [6, 3, 0, 7, 4, 1, 8, 5, 2];
+
+/**
+ * Rotates a 9-char row-major 3x3 face string clockwise by `turns * 90` degrees.
+ */
+export function rotateFaceString(face9: string, turns: 0 | 1 | 2 | 3): string {
+  if (turns === 0) return face9;
+  let cur = face9;
+  for (let t = 0; t < turns; t++) {
+    let next = '';
+    for (let i = 0; i < 9; i++) {
+      next += cur[ROT90_CW_INDEX[i]];
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+export interface DuplicateCenterMatch {
+  index: number;
+  matchedFace: Face;
+  distance: number;
+}
+
+/**
+ * Checks whether a newly captured face's center color duplicates an already-captured scan
+ * (either by perceptual center-to-center distance or by matching the same classified face).
+ */
+export function findDuplicateCenterScan(
+  newCenterLab: LabColor,
+  existingScans: LabColor[][],
+  ignoreIndex = -1,
+  centroids: Record<Face, LabColor> = DEFAULT_LAB_CENTROIDS,
+  distThreshold = 14
+): DuplicateCenterMatch | null {
+  const newFace = classifyLabAgainstCentroids(newCenterLab, centroids);
+  let closestIdx = -1;
+  let closestDist = Infinity;
+
+  for (let i = 0; i < existingScans.length; i++) {
+    if (i === ignoreIndex || !existingScans[i] || existingScans[i].length !== 9) continue;
+    const dist = deltaELabWeighted(newCenterLab, existingScans[i][4]);
+    if (dist < closestDist) {
+      closestDist = dist;
+      closestIdx = i;
+    }
+    const existingFace = classifyLabAgainstCentroids(existingScans[i][4], centroids);
+    if (existingFace === newFace) {
+      return { index: i, matchedFace: existingFace, distance: dist };
+    }
+  }
+
+  if (closestIdx !== -1 && closestDist < distThreshold) {
+    return {
+      index: closestIdx,
+      matchedFace: classifyLabAgainstCentroids(existingScans[closestIdx][4], centroids),
+      distance: closestDist,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Maps 6 unordered captured face samples to standard faces (U/R/F/D/L/B)
+ * using global minimum-DeltaE bijection (6! = 720 permutations) on the 6 center tiles.
+ */
+export function assignCapturedFacesByCenter(
+  scans: LabColor[][],
+  referenceCentroids: Record<Face, LabColor> = DEFAULT_LAB_CENTROIDS
+): Record<Face, LabColor[]> {
+  if (scans.length !== 6) {
+    throw new Error(`Expected 6 captured faces, received ${scans.length}`);
+  }
+
+  // Cost matrix: cost[scanIdx][faceIdx]
+  const costs: number[][] = scans.map((faceLabs) =>
+    ALL_FACES.map((face) => deltaELabWeighted(faceLabs[4], referenceCentroids[face]))
+  );
+
+  const used = new Array<boolean>(6).fill(false);
+  const currentPerm = new Array<number>(6).fill(0);
+  let bestPerm: number[] = [0, 1, 2, 3, 4, 5];
+  let bestCost = Infinity;
+
+  const dfs = (scanIdx: number, accCost: number) => {
+    if (accCost >= bestCost) return;
+    if (scanIdx === 6) {
+      bestCost = accCost;
+      bestPerm = [...currentPerm];
+      return;
+    }
+    for (let faceIdx = 0; faceIdx < 6; faceIdx++) {
+      if (used[faceIdx]) continue;
+      used[faceIdx] = true;
+      currentPerm[scanIdx] = faceIdx;
+      dfs(scanIdx + 1, accCost + costs[scanIdx][faceIdx]);
+      used[faceIdx] = false;
+    }
+  };
+
+  dfs(0, 0);
+
+  const mapped = {} as Record<Face, LabColor[]>;
+  for (let scanIdx = 0; scanIdx < 6; scanIdx++) {
+    mapped[ALL_FACES[bestPerm[scanIdx]]] = scans[scanIdx];
+  }
+  return mapped;
+}
+
+export interface OrientationCorrectionResult {
+  facelets: string;
+  rotations: Record<Face, 0 | 1 | 2 | 3>;
+  valid: boolean;
+  solutionCount: number;
+  totalRotationTurns: number;
+  status: 'exact' | 'corrected' | 'ambiguous' | 'unsolved';
+}
+
+/**
+ * Exhaustively searches all 4^6 = 4096 in-plane face rotations to auto-correct
+ * misoriented scans against physical Rubik's cube legality rules.
+ * When multiple valid orientations exist (e.g. symmetric patterns), selects the
+ * one requiring the fewest quarter-turn rotations.
+ */
+export function autoOrientFacelets(facelets: string): OrientationCorrectionResult {
+  const zeroRotations: Record<Face, 0 | 1 | 2 | 3> = {
+    U: 0,
+    R: 0,
+    F: 0,
+    D: 0,
+    L: 0,
+    B: 0,
+  };
+
+  if (!facelets || facelets.length !== 54) {
+    return {
+      facelets,
+      rotations: zeroRotations,
+      valid: false,
+      solutionCount: 0,
+      totalRotationTurns: 0,
+      status: 'unsolved',
+    };
+  }
+
+  // Precompute all 4 rotations for each face
+  const rotatedFaces: string[][] = ALL_FACES.map((face) => {
+    const offset = FACE_OFFSETS[face];
+    const base = facelets.slice(offset, offset + 9);
+    return [
+      base,
+      rotateFaceString(base, 1),
+      rotateFaceString(base, 2),
+      rotateFaceString(base, 3),
+    ];
+  });
+
+  let solutionCount = 0;
+  let bestCost = Infinity;
+  let bestTurns: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0];
+  let bestFacelets = facelets;
+
+  const turnStepCost = (t: number) => (t === 3 ? 1 : t);
+
+  for (let u = 0; u < 4; u++) {
+    const cU = turnStepCost(u);
+    const sU = rotatedFaces[0][u];
+    for (let r = 0; r < 4; r++) {
+      const cR = cU + turnStepCost(r);
+      const sR = rotatedFaces[1][r];
+      for (let f = 0; f < 4; f++) {
+        const cF = cR + turnStepCost(f);
+        const sF = rotatedFaces[2][f];
+        for (let d = 0; d < 4; d++) {
+          const cD = cF + turnStepCost(d);
+          const sD = rotatedFaces[3][d];
+          for (let l = 0; l < 4; l++) {
+            const cL = cD + turnStepCost(l);
+            const sL = rotatedFaces[4][l];
+            for (let b = 0; b < 4; b++) {
+              const candidate = sU + sR + sF + sD + sL + rotatedFaces[5][b];
+              if (validateCubeState(candidate).valid) {
+                solutionCount++;
+                const totalCost = cL + turnStepCost(b);
+                if (totalCost < bestCost) {
+                  bestCost = totalCost;
+                  bestTurns = [u, r, f, d, l, b];
+                  bestFacelets = candidate;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (solutionCount === 0) {
+    return {
+      facelets,
+      rotations: zeroRotations,
+      valid: false,
+      solutionCount: 0,
+      totalRotationTurns: 0,
+      status: 'unsolved',
+    };
+  }
+
+  const rotations: Record<Face, 0 | 1 | 2 | 3> = {
+    U: bestTurns[0] as 0 | 1 | 2 | 3,
+    R: bestTurns[1] as 0 | 1 | 2 | 3,
+    F: bestTurns[2] as 0 | 1 | 2 | 3,
+    D: bestTurns[3] as 0 | 1 | 2 | 3,
+    L: bestTurns[4] as 0 | 1 | 2 | 3,
+    B: bestTurns[5] as 0 | 1 | 2 | 3,
+  };
+
+  let status: OrientationCorrectionResult['status'];
+  if (solutionCount > 1) {
+    status = 'ambiguous';
+  } else if (bestCost === 0) {
+    status = 'exact';
+  } else {
+    status = 'corrected';
+  }
+
+  return {
+    facelets: bestFacelets,
+    rotations,
+    valid: true,
+    solutionCount,
+    totalRotationTurns: bestCost,
+    status,
+  };
 }

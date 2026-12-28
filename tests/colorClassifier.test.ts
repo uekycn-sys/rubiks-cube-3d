@@ -2,6 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
   rgbToLab,
   calibrateAndSolveColors,
+  calibrateAndSolveColorsWithConfidence,
+  findDuplicateCenterScan,
+  assignCapturedFacesByCenter,
+  rotateFaceString,
+  autoOrientFacelets,
   LabColor,
   RgbColor,
   ALL_FACES,
@@ -114,5 +119,68 @@ describe('CIELAB Color Classifier & Dynamic Center Calibration', () => {
     for (const f of ALL_FACES) {
       expect(counts[f]).toBe(9);
     }
+  });
+
+  it('should map unordered face scans by center color and auto-correct arbitrary face rotations', () => {
+    const cube = new CubeState();
+    cube.applyMoves(['R', 'U', "R'", 'F2', 'L', "D'", 'B', 'U2', 'R', "F'"]);
+    const expected = cube.getFacelets();
+
+    // Rotate each face by arbitrary 90-degree increments
+    const appliedRotations: Record<Face, 0 | 1 | 2 | 3> = {
+      U: 1,
+      R: 3,
+      F: 2,
+      D: 1,
+      L: 2,
+      B: 3,
+    };
+
+    const rotatedFacelets = ALL_FACES.map((face) => {
+      const offset = FACE_OFFSETS[face];
+      return rotateFaceString(expected.slice(offset, offset + 9), appliedRotations[face]);
+    }).join('');
+
+    // Deliberately shuffle the capture order
+    const capturedByFace = buildSyntheticCapturedFaces(rotatedFacelets, (rgb) => rgb);
+    const shuffledScans: LabColor[][] = [
+      capturedByFace.B,
+      capturedByFace.D,
+      capturedByFace.L,
+      capturedByFace.U,
+      capturedByFace.F,
+      capturedByFace.R,
+    ];
+
+    const mapped = assignCapturedFacesByCenter(shuffledScans);
+    const rawFacelets = calibrateAndSolveColors(mapped);
+    expect(validateCubeState(rawFacelets).valid).toBe(false);
+
+    const oriented = autoOrientFacelets(rawFacelets);
+    expect(oriented.valid).toBe(true);
+    expect(oriented.status).toBe('corrected');
+    expect(oriented.solutionCount).toBe(1);
+    expect(oriented.facelets).toBe(expected);
+  });
+
+  it('should detect duplicate center scans and flag low-confidence tiles', () => {
+    const cube = new CubeState();
+    const capturedByFace = buildSyntheticCapturedFaces(cube.getFacelets(), (rgb) => rgb);
+    const existing = [capturedByFace.U, capturedByFace.F];
+
+    const dup = findDuplicateCenterScan(capturedByFace.F[4], existing);
+    expect(dup).not.toBeNull();
+    expect(dup?.index).toBe(1);
+
+    const unique = findDuplicateCenterScan(capturedByFace.R[4], existing);
+    expect(unique).toBeNull();
+
+    // Ignore self when retaking slot 1
+    const selfRetake = findDuplicateCenterScan(capturedByFace.F[4], existing, 1);
+    expect(selfRetake).toBeNull();
+
+    const solved = calibrateAndSolveColorsWithConfidence(capturedByFace);
+    expect(solved.facelets).toBe(cube.getFacelets());
+    expect(Array.isArray(solved.lowConfidenceIndices)).toBe(true);
   });
 });

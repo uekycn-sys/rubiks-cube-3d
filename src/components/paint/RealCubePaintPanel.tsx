@@ -3,7 +3,7 @@ import { useCubeStore } from '../../store/useCubeStore';
 import { store } from '../../store/cubeStore';
 import { NetEditor } from './NetEditor';
 import { PaintPalette } from './PaintPalette';
-import { CameraScannerModal } from './CameraScannerModal';
+import { CameraScannerModal, ScanCompleteMeta } from './CameraScannerModal';
 import { solveCube } from '../../core/solverService';
 import { solveLBL } from '../../core/lblSolver';
 import { Face, SolverMethod } from '../../core/types';
@@ -27,9 +27,12 @@ export const RealCubePaintPanel: React.FC<RealCubePaintPanelProps> = ({
     solverMethod,
   } = useCubeStore();
   const [showScanner, setShowScanner] = useState(false);
+  const [scanLowConfidenceIndices, setScanLowConfidenceIndices] = useState<number[]>([]);
+  const [scanStatusHint, setScanStatusHint] = useState<string>('');
 
   const handleFaceletClick = (index: number) => {
     store.setPaintFacelet(index, selectedPaintColor);
+    setScanLowConfidenceIndices((prev) => prev.filter((i) => i !== index));
     soundManager.playPaint();
   };
 
@@ -137,7 +140,16 @@ export const RealCubePaintPanel: React.FC<RealCubePaintPanelProps> = ({
         </div>
         <NetEditor
           facelets={paintFacelets}
-          problemIndices={validationResult.problemIndices}
+          problemIndices={
+            !validationResult.valid && scanLowConfidenceIndices.length > 0
+              ? Array.from(
+                  new Set([
+                    ...(validationResult.problemIndices ?? []),
+                    ...scanLowConfidenceIndices,
+                  ])
+                )
+              : validationResult.problemIndices
+          }
           onFaceletClick={handleFaceletClick}
         />
       </div>
@@ -156,6 +168,11 @@ export const RealCubePaintPanel: React.FC<RealCubePaintPanelProps> = ({
 
       {/* 5. Validation Bar & AI Tutor Entry CTA */}
       <div className="flex flex-col gap-2 pt-1 border-t border-slate-800/80">
+        {scanStatusHint && (
+          <div className="px-3 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/25 text-sky-200 text-[11px]">
+            {scanStatusHint}
+          </div>
+        )}
         {/* Status Message */}
         {!validationResult.valid ? (
           <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-start gap-2 leading-relaxed">
@@ -252,8 +269,21 @@ export const RealCubePaintPanel: React.FC<RealCubePaintPanelProps> = ({
       {/* Camera Real-Time Scanner Modal */}
       {showScanner && (
         <CameraScannerModal
-          onComplete={(scannedFacelets) => {
+          onComplete={(scannedFacelets, meta?: ScanCompleteMeta) => {
             store.setPaintFacelets(scannedFacelets);
+            if (meta?.status === 'unsolved') {
+              setScanLowConfidenceIndices(meta.lowConfidenceIndices);
+              setScanStatusHint('📷 已导入扫描结果：红框同时高亮了最可能因反光误判的贴片，点选即可微调。');
+            } else if (meta?.status === 'corrected') {
+              setScanLowConfidenceIndices([]);
+              setScanStatusHint('📷 扫描成功：已自动完成 6 面归位与方向纠偏。');
+            } else if (meta?.status === 'ambiguous') {
+              setScanLowConfidenceIndices([]);
+              setScanStatusHint('📷 扫描成功：存在对称多解，已选择最小旋转方案。');
+            } else {
+              setScanLowConfidenceIndices([]);
+              setScanStatusHint('');
+            }
             setShowScanner(false);
           }}
           onClose={() => setShowScanner(false)}

@@ -3,85 +3,27 @@ import { createPortal } from 'react-dom';
 import { Face } from '../../core/types';
 import {
   LabColor,
-  SCAN_ORDER,
   classifyLabAgainstCentroids,
-  calibrateAndSolveColors,
+  findDuplicateCenterScan,
+  assignCapturedFacesByCenter,
+  calibrateAndSolveColorsWithConfidence,
+  autoOrientFacelets,
+  OrientationCorrectionResult,
   sampleGrid3x3FromCanvas,
 } from '../../core/colorClassifier';
+import { validateCubeState } from '../../core/cubeValidator';
 import { COLOR_TO_HEX_STRING, FACE_TO_COLOR_NAME } from '../../engine/themes';
 import { soundManager } from '../../audio/SoundManager';
 
+export interface ScanCompleteMeta {
+  status: OrientationCorrectionResult['status'];
+  lowConfidenceIndices: number[];
+}
+
 interface CameraScannerModalProps {
-  onComplete: (facelets: string) => void;
+  onComplete: (facelets: string, meta?: ScanCompleteMeta) => void;
   onClose: () => void;
 }
-
-interface ScanStepMeta {
-  face: Face;
-  label: string;
-  centerColorZh: string;
-  topEdgeColor: Face;
-  bottomEdgeColor: Face;
-  topHint: string;
-  flipInstruction: string;
-}
-
-const SCAN_STEPS: ScanStepMeta[] = [
-  {
-    face: 'F',
-    label: '正面 (F)',
-    centerColorZh: '绿色中心',
-    topEdgeColor: 'U',
-    bottomEdgeColor: 'D',
-    topHint: '白顶 ↑ / 黄底 ↓',
-    flipInstruction: '第 1 步：保持【白心朝上】，让【绿心面】正对镜头框内',
-  },
-  {
-    face: 'R',
-    label: '右面 (R)',
-    centerColorZh: '红色中心',
-    topEdgeColor: 'U',
-    bottomEdgeColor: 'D',
-    topHint: '白顶 ↑ / 黄底 ↓',
-    flipInstruction: '保持白顶不动，将魔方【向左横转 90°】，让【红心面】正对镜头',
-  },
-  {
-    face: 'B',
-    label: '背面 (B)',
-    centerColorZh: '蓝色中心',
-    topEdgeColor: 'U',
-    bottomEdgeColor: 'D',
-    topHint: '白顶 ↑ / 黄底 ↓',
-    flipInstruction: '继续【向左横转 90°】，让【蓝心面】正对镜头',
-  },
-  {
-    face: 'L',
-    label: '左面 (L)',
-    centerColorZh: '橙色中心',
-    topEdgeColor: 'U',
-    bottomEdgeColor: 'D',
-    topHint: '白顶 ↑ / 黄底 ↓',
-    flipInstruction: '继续【向左横转 90°】，让【橙心面】正对镜头',
-  },
-  {
-    face: 'U',
-    label: '顶面 (U)',
-    centerColorZh: '白色中心',
-    topEdgeColor: 'B',
-    bottomEdgeColor: 'F',
-    topHint: '蓝边 ↑ / 绿边 ↓',
-    flipInstruction: '先回到绿面正对，再将魔方【向下翻转 90°】，让【白心面】朝向镜头（蓝在上、绿在下）',
-  },
-  {
-    face: 'D',
-    label: '底面 (D)',
-    centerColorZh: '黄色中心',
-    topEdgeColor: 'F',
-    bottomEdgeColor: 'B',
-    topHint: '绿边 ↑ / 蓝边 ↓',
-    flipInstruction: '回到绿面正对，再将魔方【向上翻转 90°】，让【黄心面】朝向镜头（绿在上、蓝在下）',
-  },
-];
 
 const AUTO_STABLE_MS = 800; // 0.8s continuous stability
 const COOLDOWN_AFTER_CAPTURE_MS = 650;
@@ -109,8 +51,14 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   // Live preview data
   const [previewFaces, setPreviewFaces] = useState<Face[]>(new Array(9).fill('F'));
   const latestLabsRef = useRef<LabColor[]>([]);
-  const capturedLabsRef = useRef<Partial<Record<Face, LabColor[]>>>({});
-  const [capturedSummary, setCapturedSummary] = useState<Partial<Record<Face, Face[]>>>({});
+  const capturedScansRef = useRef<LabColor[][]>([]);
+  const [capturedSlots, setCapturedSlots] = useState<Face[][]>([]);
+  const [scanNotice, setScanNotice] = useState<string>('');
+  const [unsolvedDraft, setUnsolvedDraft] = useState<{
+    facelets: string;
+    lowConfidenceIndices: number[];
+    message: string;
+  } | null>(null);
 
   // Stability tracking refs
   const lastSignatureRef = useRef<string>('');
@@ -119,7 +67,6 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
   const captureFlashRef = useRef<boolean>(false);
   const [flashActive, setFlashActive] = useState(false);
 
-  const currentStep = SCAN_STEPS[stepIdx];
 
   // Stop active MediaStream tracks cleanly
   const stopStream = useCallback(() => {
@@ -241,13 +188,34 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
       setFlashActive(false);
     }, 180);
 
-    const face = SCAN_ORDER[stepIdx];
     const clonedLabs = latestLabsRef.current.map((c) => ({ ...c }));
-    capturedLabsRef.current[face] = clonedLabs;
-    setCapturedSummary((prev) => ({
-      ...prev,
-      [face]: [...previewFaces],
-    }));
+
+    // Deduplicate: reject if the center color matches an already-captured face
+    const duplicate = findDuplicateCenterScan(
+      clonedLabs[4],
+      capturedScansRef.current,
+      stepIdx
+    );
+    if (duplicate) {
+      setScanNotice(
+        `检测到重复：当前面与第 #${duplicate.index + 1} 面（${FACE_TO_COLOR_NAME[duplicate.matchedFace]}中心）颜色相同，请换未拍过的面，或点上方 #${duplicate.index + 1} 重拍覆盖。`
+      );
+      lastSignatureRef.current = '';
+      stableStartTimeRef.current = 0;
+      setStabilityProgress(0);
+      cooldownUntilRef.current = performance.now() + COOLDOWN_AFTER_CAPTURE_MS;
+      return;
+    }
+
+    const nextScans = [...capturedScansRef.current];
+    nextScans[stepIdx] = clonedLabs;
+    capturedScansRef.current = nextScans;
+
+    const nextSlots = [...capturedSlots];
+    nextSlots[stepIdx] = [...previewFaces];
+    setCapturedSlots(nextSlots);
+    setScanNotice('');
+    setUnsolvedDraft(null);
 
     // Reset stability tracker with cooldown so user has time to flip the cube
     lastSignatureRef.current = '';
@@ -255,30 +223,50 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
     setStabilityProgress(0);
     cooldownUntilRef.current = performance.now() + COOLDOWN_AFTER_CAPTURE_MS;
 
-    if (stepIdx < SCAN_ORDER.length - 1) {
+    const allCaptured =
+      nextScans.length === 6 && nextScans.every((s) => Array.isArray(s) && s.length === 9);
+
+    if (!allCaptured) {
       soundManager.playClick();
-      setStepIdx((prev) => prev + 1);
+      const nextEmpty = nextScans.findIndex((s) => !s || s.length !== 9);
+      setStepIdx(nextEmpty !== -1 ? nextEmpty : Math.min(5, stepIdx + 1));
     } else {
-      // All 6 faces scanned! Run center-calibrated global 54-tile classification
-      const fullSamples = capturedLabsRef.current as Record<Face, LabColor[]>;
-      const solvedFacelets = calibrateAndSolveColors(fullSamples);
-      soundManager.playPaint();
-      stopStream();
-      onComplete(solvedFacelets);
+      // All 6 faces scanned in any order/orientation:
+      // 1. Assign unordered scans to U/R/F/D/L/B via center tiles
+      // 2. Run center-calibrated global 9-color CIELAB classification with confidence margins
+      // 3. Exhaustively test all 4^6 = 4096 face rotations for physical legality
+      const mappedSamples = assignCapturedFacesByCenter(nextScans);
+      const solved = calibrateAndSolveColorsWithConfidence(mappedSamples);
+      const oriented = autoOrientFacelets(solved.facelets);
+
+      if (oriented.valid) {
+        soundManager.playPaint();
+        stopStream();
+        onComplete(oriented.facelets, {
+          status: oriented.status,
+          lowConfidenceIndices: [],
+        });
+      } else {
+        const validation = validateCubeState(oriented.facelets);
+        setUnsolvedDraft({
+          facelets: oriented.facelets,
+          lowConfidenceIndices: solved.lowConfidenceIndices,
+          message: validation.message || '魔方物理状态异常',
+        });
+        setScanNotice(
+          `未找到合法方向：${validation.message}。可能是某格反光误判，可点上方任意 #1~#6 重拍，或直接导入 2D 图微调。`
+        );
+      }
     }
-  }, [cameraStatus, stepIdx, previewFaces, stopStream, onComplete]);
+  }, [cameraStatus, stepIdx, previewFaces, capturedSlots, stopStream, onComplete]);
 
   // Retake previous face
   const handleRetakePrev = () => {
     if (stepIdx <= 0) return;
     const prevIdx = stepIdx - 1;
-    const prevFace = SCAN_ORDER[prevIdx];
-    delete capturedLabsRef.current[prevFace];
-    setCapturedSummary((prev) => {
-      const next = { ...prev };
-      delete next[prevFace];
-      return next;
-    });
+    capturedScansRef.current = capturedScansRef.current.slice(0, prevIdx);
+    setCapturedSlots((prev) => prev.slice(0, prevIdx));
+    setScanNotice('已退回上一面，可重新对准拍照');
     lastSignatureRef.current = '';
     stableStartTimeRef.current = 0;
     setStabilityProgress(0);
@@ -445,14 +433,16 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           </div>
         </div>
 
-        {/* 6-Step Progress Pills */}
+        {/* 6-Step Progress Pills (Free Order) */}
         <div className="grid grid-cols-6 gap-1 px-4 py-2.5 bg-slate-900/70 border-b border-slate-800/80">
-          {SCAN_STEPS.map((s, idx) => {
-            const isDone = Boolean(capturedSummary[s.face]);
+          {Array.from({ length: 6 }).map((_, idx) => {
+            const slot = capturedSlots[idx];
+            const isDone = Boolean(slot);
             const isCurrent = idx === stepIdx;
+            const centerFace = slot ? slot[4] : null;
             return (
               <button
-                key={s.face}
+                key={idx}
                 type="button"
                 disabled={idx > stepIdx && !isDone}
                 onClick={() => {
@@ -472,58 +462,41 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
                 }`}
               >
                 <span className="flex items-center gap-1">
-                  <span
-                    style={{ backgroundColor: COLOR_TO_HEX_STRING[s.face] }}
-                    className="w-2 h-2 rounded-full border border-white/40 inline-block"
-                  />
-                  <span>{s.face}</span>
+                  {centerFace ? (
+                    <span
+                      style={{ backgroundColor: COLOR_TO_HEX_STRING[centerFace] }}
+                      className="w-2 h-2 rounded-full border border-white/40 inline-block"
+                    />
+                  ) : (
+                    <span className="w-2 h-2 rounded-full bg-slate-700 inline-block" />
+                  )}
+                  <span>#{idx + 1}</span>
                 </span>
                 <span className="text-[9px] opacity-80">
-                  {isDone ? '✓ 已录' : isCurrent ? '扫描中' : `${idx + 1}/6`}
+                  {isDone && centerFace ? `✓ ${FACE_TO_COLOR_NAME[centerFace]}` : isCurrent ? '拍摄中' : '待拍'}
                 </span>
               </button>
             );
           })}
         </div>
 
-        {/* Orientation & Flip Diagram Banner */}
+        {/* Free-Order Auto-Orientation Banner */}
         <div className="px-4 py-2.5 bg-gradient-to-r from-sky-950/70 via-slate-900 to-indigo-950/60 border-b border-slate-800 flex items-center gap-3">
-          {/* Mini Cube Orientation Visual Diagram */}
-          <div className="flex flex-col items-center shrink-0 bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-slate-700/70">
-            <div className="flex items-center gap-1 text-[9px] text-slate-300 mb-0.5">
-              <span
-                style={{ backgroundColor: COLOR_TO_HEX_STRING[currentStep.topEdgeColor] }}
-                className="w-2 h-2 rounded-sm border border-white/40"
-              />
-              <span>上:{FACE_TO_COLOR_NAME[currentStep.topEdgeColor]}</span>
-            </div>
-            <div
-              style={{ backgroundColor: COLOR_TO_HEX_STRING[currentStep.face] }}
-              className="w-7 h-7 rounded-md border-2 border-white shadow-md flex items-center justify-center text-[10px] font-black text-black/80"
-            >
-              {currentStep.face}
-            </div>
-            <div className="flex items-center gap-1 text-[9px] text-slate-400 mt-0.5">
-              <span
-                style={{ backgroundColor: COLOR_TO_HEX_STRING[currentStep.bottomEdgeColor] }}
-                className="w-2 h-2 rounded-sm border border-white/40"
-              />
-              <span>下:{FACE_TO_COLOR_NAME[currentStep.bottomEdgeColor]}</span>
-            </div>
+          <div className="flex flex-col items-center justify-center shrink-0 bg-slate-950/80 w-12 h-12 rounded-xl border border-slate-700/70">
+            <span className="text-lg">🧭</span>
           </div>
 
-          {/* Step Direction Copy */}
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 mb-0.5">
               <span className="px-2 py-0.5 rounded-md bg-sky-500 text-slate-950 font-bold text-[11px]">
-                第 {stepIdx + 1}/6 面 · {currentStep.label}
+                第 {stepIdx + 1}/6 面 · 自由顺序
               </span>
-              <span className="text-xs font-semibold text-amber-300">
-                {currentStep.centerColorZh}（{currentStep.topHint}）
+              <span className="text-xs font-semibold text-emerald-300">
+                自动归位 + 4096 方向纠偏
               </span>
             </div>
             <p className="text-xs text-slate-200 leading-relaxed">
-              {currentStep.flipInstruction}
+              {scanNotice || '无需按顺序、也不用担心拍歪：把魔方 6 个不同颜色的中心面各拍一张，完成后自动匹配面位并对齐旋转方向。'}
             </p>
           </div>
         </div>
@@ -638,6 +611,29 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
           )}
         </div>
 
+        {/* Unsolved Draft Warning Bar */}
+        {unsolvedDraft && (
+          <div className="px-4 py-2.5 bg-amber-500/15 border-t border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-200">
+            <span className="leading-snug">
+              ⚠️ 已拍满 6 面，但 4096 种方向均未通过物理校验（可能存在反光误判）。可点上方 <strong>#1~#6</strong> 重拍某面，或直接导入并在 2D 图中微调高亮格。
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                soundManager.playPaint();
+                stopStream();
+                onComplete(unsolvedDraft.facelets, {
+                  status: 'unsolved',
+                  lowConfidenceIndices: unsolvedDraft.lowConfidenceIndices,
+                });
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer hover:brightness-110"
+            >
+              仍导入 2D 图微调
+            </button>
+          </div>
+        )}
+
         {/* Bottom Controls Bar */}
         <div className="p-3.5 sm:p-4 border-t border-slate-800 bg-slate-900/90 flex flex-col gap-2.5">
           {/* Auto-capture Toggle & Shortcut Hint */}
@@ -691,7 +687,7 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
             >
               <span>📸</span>
               <span>
-                {stepIdx === 5 ? '拍照录入最后一面并完成识别' : `拍照录入 ${currentStep.label} (空格)`}
+                {stepIdx === 5 ? '拍照最后一面并自动纠偏识别' : `拍照录入第 ${stepIdx + 1}/6 面 (空格)`}
               </span>
             </button>
           </div>
